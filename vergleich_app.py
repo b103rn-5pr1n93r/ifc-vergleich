@@ -39,7 +39,8 @@ def fehlende_pakete():
             fehlt.append(name)
     return fehlt
 
-ZUSTAND = {"dir": None, "dateien": {}, "namen": {}, "excel": None, "bcf": None, "klassen": [], "ansicht": {}}
+ZUSTAND = {"dir": None, "dateien": {}, "namen": {}, "excel": None, "bcf": None, "klassen": [], "ansicht": {},
+           "daten": None, "auswahl": None, "sprache": "de"}
 SPERRE = threading.Lock()
 ANSICHT_SPERRE = threading.Lock()
 # three.js und die 3D-Ansicht: aus dem Ordner "web" neben diesem Programm, falls vorhanden, sonst die
@@ -49,10 +50,32 @@ WEB_DATEIEN = ("three.module.min.js", "OrbitControls.js", "ansicht.js")
 MAX_ZEILEN = 400  # so viele Zeilen je Tabelle werden im Browser angezeigt, die Excel-Datei enthält alle
 
 
-def tabelle(df):
-    df = vs.anzeige(df)
+# Meldungen des Servers in beiden Sprachen (Sprache kommt als ?lang=de|en oder im JSON als "sprache")
+MELDUNGEN = {
+    "de": {"nur_lokal": "Nur lokal erreichbar.", "nicht_gefunden": "Nicht gefunden.",
+           "ansicht_fehlt": "3D-Ansicht nicht gefunden.", "stand_fehlt": "Stand %s ist nicht geladen.",
+           "adresse": "Unbekannte Adresse.", "platz": "Ungültiger Platz.",
+           "beide": "Bitte zuerst beide Dateien auswählen.",
+           "klasse": "Bitte mindestens eine Komponente (IFC-Klasse) auswählen.",
+           "feld": "Bitte mindestens eine Eigenschaft auswählen.",
+           "kein_vergleich": "Noch kein Vergleich vorhanden."},
+    "en": {"nur_lokal": "Only reachable locally.", "nicht_gefunden": "Not found.",
+           "ansicht_fehlt": "3D view not found.", "stand_fehlt": "Model %s is not loaded.",
+           "adresse": "Unknown address.", "platz": "Invalid slot.",
+           "beide": "Please select both files first.",
+           "klasse": "Please select at least one component (IFC class).",
+           "feld": "Please select at least one property.",
+           "kein_vergleich": "No comparison yet."},
+}
+DATEINAMEN = {"de": "staendevergleich", "en": "ifc_comparison"}
+
+
+def tabelle(df, sprache="de"):
+    schluessel = [str(s) for s in df.columns]
+    df = vs.anzeige(df, sprache)
     d = json.loads(df.to_json(orient="split", force_ascii=False))
-    return {"spalten": d["columns"], "zeilen": d["data"][:MAX_ZEILEN], "gesamt": len(d["data"])}
+    return {"spalten": d["columns"], "schluessel": schluessel, "zeilen": d["data"][:MAX_ZEILEN],
+            "gesamt": len(d["data"])}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -72,10 +95,16 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, daten, status=200):
         self._senden(status, "application/json; charset=utf-8", json.dumps(daten, ensure_ascii=False).encode("utf-8"))
 
+    def _sprache(self):
+        return vs.sprache_von(parse_qs(urlparse(self.path).query).get("lang", [""])[0])
+
+    def _m(self, schluessel):
+        return MELDUNGEN[self._sprache()][schluessel]
+
     def _lokal(self):
         host = self.headers.get("Host", "").rsplit(":", 1)[0]
         if host not in ("127.0.0.1", "localhost"):
-            self._senden(403, "text/plain; charset=utf-8", b"Nur lokal erreichbar.")
+            self._senden(403, "text/plain; charset=utf-8", "Nur lokal erreichbar. / Only reachable locally.".encode("utf-8"))
             return False
         return True
 
@@ -88,15 +117,15 @@ class Handler(BaseHTTPRequestHandler):
         elif pfad == "/excel" and ZUSTAND["excel"] and os.path.exists(ZUSTAND["excel"]):
             with open(ZUSTAND["excel"], "rb") as f:
                 self._senden(200, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f.read(),
-                             {"Content-Disposition": 'attachment; filename="staendevergleich.xlsx"'})
+                             {"Content-Disposition": 'attachment; filename="%s.xlsx"' % DATEINAMEN[ZUSTAND["sprache"]]})
         elif pfad == "/bcf" and ZUSTAND["bcf"] and os.path.exists(ZUSTAND["bcf"]):
             with open(ZUSTAND["bcf"], "rb") as f:
                 self._senden(200, "application/octet-stream", f.read(),
-                             {"Content-Disposition": 'attachment; filename="staendevergleich.bcfzip"'})
+                             {"Content-Disposition": 'attachment; filename="%s.bcfzip"' % DATEINAMEN[ZUSTAND["sprache"]]})
         elif pfad.startswith("/web/") and pfad[5:] in WEB_DATEIEN:
             inhalt = web_datei(pfad[5:])
             if inhalt is None:
-                self._senden(404, "text/plain; charset=utf-8", b"3D-Ansicht nicht gefunden.")
+                self._senden(404, "text/plain; charset=utf-8", self._m("ansicht_fehlt").encode("utf-8"))
                 return
             self._senden(200, "text/javascript; charset=utf-8", inhalt)
         elif pfad in ("/ansicht", "/ansicht.bin"):
@@ -116,12 +145,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._senden(200, "application/octet-stream", roh)
         else:
-            self._senden(404, "text/plain; charset=utf-8", b"Nicht gefunden.")
+            self._senden(404, "text/plain; charset=utf-8", self._m("nicht_gefunden").encode("utf-8"))
 
     def _ansicht(self, stand):
         """Geometrie eines Stands für die 3D-Ansicht, einmal berechnet und dann zwischengespeichert."""
         if stand not in ("A", "B") or stand not in ZUSTAND["dateien"]:
-            raise ValueError("Stand %s ist nicht geladen." % stand)
+            raise ValueError(self._m("stand_fehlt") % stand)
         schluessel = tuple(sorted(ZUSTAND["klassen"]))
         with ANSICHT_SPERRE:
             vorrat = ZUSTAND["ansicht"].get(stand)
@@ -145,8 +174,13 @@ class Handler(BaseHTTPRequestHandler):
                 auswahl = json.loads(self.rfile.read(laenge) or b"{}")
                 with SPERRE:
                     self._json(self._vergleiche(auswahl))
+            elif url.path == "/sprache":   # Ergebnis, Excel und BCF in der anderen Sprache, ohne neu einzulesen
+                with SPERRE:
+                    if not ZUSTAND["daten"]:
+                        raise ValueError(self._m("kein_vergleich"))
+                    self._json(self._auswerten(self._sprache()))
             else:
-                self._json({"fehler": "Unbekannte Adresse."}, 404)
+                self._json({"fehler": self._m("adresse")}, 404)
         except ValueError as fehler:  # Eingabefehler: nur die Meldung zeigen
             self._json({"fehler": str(fehler)}, 400)
         except Exception as fehler:
@@ -157,7 +191,7 @@ class Handler(BaseHTTPRequestHandler):
     def _upload(self, qs):
         platz = qs.get("slot", [""])[0]
         if platz not in ("A", "B"):
-            raise ValueError("Ungültiger Platz.")
+            raise ValueError(self._m("platz"))
         name = qs.get("name", [platz + ".ifc"])[0]
         rest = int(self.headers.get("Content-Length", 0))
         ziel = os.path.join(ZUSTAND["dir"], platz + ".ifc")
@@ -172,57 +206,71 @@ class Handler(BaseHTTPRequestHandler):
         ZUSTAND["dateien"][platz] = ziel
         ZUSTAND["ansicht"].pop(platz, None)
         ZUSTAND["namen"][platz] = os.path.basename(name)
+        ZUSTAND["daten"] = None
         return {"ok": True, "bytes": gesamt - rest}
 
     def _scan(self):
         if not all(p in ZUSTAND["dateien"] for p in ("A", "B")):
-            raise ValueError("Bitte zuerst beide Dateien auswählen.")
+            raise ValueError(self._m("beide"))
         return {
             "A": vs.scanne_modell(ZUSTAND["dateien"]["A"]),
             "B": vs.scanne_modell(ZUSTAND["dateien"]["B"]),
             "standard_klassen": vs.STANDARD_KLASSEN,
             "standard_felder": vs.STANDARD_FELDER,
-            "basisfelder": vs.BASISFELDER,
+            "basisfelder": {"de": vs.BASISFELDER, "en": vs.BASISFELDER_EN},
             "optionale": vs.OPTIONALE_FELDER,
             "genauigkeit": {"standard": vs.STANDARD_GENAUIGKEIT, "mm": vs.GENAUIGKEIT_MM, "m2": vs.GENAUIGKEIT_M2},
             "versionen": vs.versionen(),
-            "hinweistext": vs.HAFTUNGSHINWEIS,
+            "hinweistext": vs.HAFTUNGSHINWEISE,
         }
 
     def _vergleiche(self, auswahl):
         klassen = auswahl.get("klassen") or []
         felder = auswahl.get("felder") or []
+        sprache = vs.sprache_von(auswahl.get("sprache"))
         if not klassen:
-            raise ValueError("Bitte mindestens eine Komponente (IFC-Klasse) auswählen.")
+            raise ValueError(MELDUNGEN[sprache]["klasse"])
         if not felder:
-            raise ValueError("Bitte mindestens eine Eigenschaft auswählen.")
+            raise ValueError(MELDUNGEN[sprache]["feld"])
         g = auswahl.get("genauigkeit") or {}
         genauigkeit = {k: float(g[k]) for k in ("mm", "m2") if g.get(k) and float(g[k]) > 0}
+        ZUSTAND["daten"] = None
+        ZUSTAND["daten"] = vs.lese_staende(ZUSTAND["dateien"]["A"], ZUSTAND["dateien"]["B"], klassen, felder)
+        ZUSTAND["auswahl"] = (list(klassen), list(felder), genauigkeit)
+        ZUSTAND["klassen"] = list(klassen)
+        return self._auswerten(sprache)
+
+    def _auswerten(self, sprache):
+        """Vergleich der eingelesenen Stände in der gewählten Sprache, schreibt Excel und BCF neu."""
+        klassen, felder, genauigkeit = ZUSTAND["auswahl"]
+        alt, neu = ZUSTAND["daten"]
         ausgabe = os.path.join(ZUSTAND["dir"], "staendevergleich.xlsx")
-        erg = vs.vergleiche_dateien(ZUSTAND["dateien"]["A"], ZUSTAND["dateien"]["B"], klassen, felder, ausgabe,
-                                    namen=(ZUSTAND["namen"]["A"], ZUSTAND["namen"]["B"]), genauigkeit=genauigkeit)
+        erg = vs.werte_aus(alt, neu, klassen, felder, ausgabe, namen=(ZUSTAND["namen"]["A"], ZUSTAND["namen"]["B"]),
+                           genauigkeit=genauigkeit, sprache=sprache)
         ZUSTAND["excel"] = ausgabe
         ZUSTAND["bcf"] = erg["bcf"]
-        ZUSTAND["klassen"] = list(klassen)
+        ZUSTAND["sprache"] = sprache
         # Je Zeile der Änderungen die GlobalIds in A und B, für die 3D-Ansicht
         gruppen = {nr: {"A": [d["GlobalId"] for d in a], "B": [d["GlobalId"] for d in b], "diff": len(b) - len(a)}
                    for nr, (a, b) in erg["Gruppen"].items()}
         return {
+            "sprache": sprache,
             "gruppen": gruppen,
             "bcf_themen": erg["bcf_themen"],
             "hinweise": erg["hinweise"],
             "kennzahlen": {k: erg[k] for k in ("anzahl_a", "anzahl_b", "unveraendert", "zugefuegt", "weggefallen",
                                                 "flaeche_a", "flaeche_b")},
-            "aenderungen": tabelle(erg["Aenderungen"]),
-            "zusammenfassung": tabelle(erg["Zusammenfassung"]),
+            "aenderungen": tabelle(erg["Aenderungen"], sprache),
+            "zusammenfassung": tabelle(erg["Zusammenfassung"], sprache),
         }
 
 
 def starte(port=8765, browser=True):
     fehlt = fehlende_pakete()
     if fehlt:
-        sys.exit("Es fehlen Python-Pakete: %s.\nInstallation: python -m pip install %s\n"
-                 "(oder das Start-Skript starte_windows.bat bzw. starte_mac.command verwenden)"
+        sys.exit("Es fehlen Python-Pakete / Missing Python packages: %s.\n"
+                 "Installation: python -m pip install %s\n"
+                 "(oder das Start-Skript / or the start script starte_windows.bat, starte_mac.command)"
                  % (", ".join(fehlt), " ".join("ifcopenshell" if f == "ifcopenshell" else f for f in fehlt)))
     ZUSTAND["dir"] = tempfile.mkdtemp(prefix="ifcvergleich_")
     atexit.register(shutil.rmtree, ZUSTAND["dir"], True)
@@ -233,9 +281,9 @@ def starte(port=8765, browser=True):
         except OSError:
             continue
     else:
-        sys.exit("Kein freier Port gefunden.")
+        sys.exit("Kein freier Port gefunden. / No free port found.")
     adresse = "http://127.0.0.1:%d/" % server.server_address[1]
-    print("IFC-Vergleich läuft unter", adresse, "(beenden mit Strg+C)")
+    print("IFC-Vergleich läuft unter / running at", adresse, "(beenden / quit: Strg+C / Ctrl+C)")
     if browser:
         threading.Timer(0.5, webbrowser.open, args=(adresse,)).start()
     return server
@@ -290,7 +338,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nBeendet.")
+        print("\nBeendet. / Stopped.")
 
 
 SEITE = r"""<!doctype html>
@@ -364,76 +412,80 @@ td.el details>div{margin-top:4px;max-height:240px;overflow:auto;word-break:break
 #tab-aend tbody tr{cursor:pointer}
 #tab-aend tbody tr:hover{background:var(--chip)}
 #tab-aend tbody tr.gewaehlt{background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.kopf{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 4px}
+.kopf h1{margin:0}
+#sprache button{padding:4px 10px;font-size:13px}
 </style>
 </head>
 <body>
 <main>
-<h1>IFC-Stände vergleichen</h1>
-<p class="sub">Vergleicht zwei Modellstände nach Eigenschaften, unabhängig von GlobalId und Lage. Die Dateien bleiben auf diesem Rechner.</p>
-<p class="hinweis" id="haftung">Hilfsmittel ohne Gewähr. Ergebnisse hängen von der Qualität der IFC-Daten ab und sind vor Abrechnung, Nachträgen oder anderen Entscheidungen zu prüfen.</p>
+<div class="kopf"><h1 data-t="titel">IFC-Stände vergleichen</h1>
+  <span class="umschalter" id="sprache" title="Sprache / Language"><button data-l="de">DE</button><button data-l="en">EN</button></span></div>
+<p class="sub" data-t="untertitel">Vergleicht zwei Modellstände nach Eigenschaften, unabhängig von GlobalId und Lage. Die Dateien bleiben auf diesem Rechner.</p>
+<p class="hinweis" id="haftung" data-t="haftung">Hilfsmittel ohne Gewähr. Ergebnisse hängen von der Qualität der IFC-Daten ab und sind vor Abrechnung, Nachträgen oder anderen Entscheidungen zu prüfen.</p>
 
 <section>
-  <h2><span class="nr">1</span>Dateien wählen</h2>
+  <h2><span class="nr">1</span><span data-t="s1">Dateien wählen</span></h2>
   <div class="zeile">
-    <div><label class="datei" for="fa">Stand A (älter)</label><input type="file" id="fa" accept=".ifc"><div class="st" id="sta"></div></div>
-    <div><label class="datei" for="fb">Stand B (neuer)</label><input type="file" id="fb" accept=".ifc"><div class="st" id="stb"></div></div>
+    <div><label class="datei" for="fa" data-t="standA_alt">Stand A (älter)</label><input type="file" id="fa" accept=".ifc"><div class="st" id="sta"></div></div>
+    <div><label class="datei" for="fb" data-t="standB_neu">Stand B (neuer)</label><input type="file" id="fb" accept=".ifc"><div class="st" id="stb"></div></div>
   </div>
-  <p><button class="haupt" id="einlesen" disabled>Dateien einlesen</button> <span class="st" id="stein"></span></p>
+  <p><button class="haupt" id="einlesen" disabled data-t="einlesen">Dateien einlesen</button> <span class="st" id="stein"></span></p>
   <div class="fehler" id="fehler1"></div>
 </section>
 
 <div id="einstellungen" hidden>
 <div class="spalten">
 <section>
-  <h2><span class="nr">2</span>Komponenten (IFC-Klassen)</h2>
+  <h2><span class="nr">2</span><span data-t="s2">Komponenten (IFC-Klassen)</span></h2>
   <div class="liste" id="klassen"></div>
-  <p class="hinweis">Voreingestellt: IfcPlate, IfcMember, IfcWindow und IfcDoor, soweit vorhanden.</p>
-  <p class="hinweis" id="vorhang" hidden></p>
+  <p class="hinweis" data-t="klassen_hinweis">Voreingestellt: IfcPlate, IfcMember, IfcWindow und IfcDoor, soweit vorhanden.</p>
+  <p class="hinweis" id="vorhang" hidden data-t="vorhang">Das Modell enthält Vorhangfassaden (IfcCurtainWall). Bestehen sie aus Teilen (IfcPlate, IfcMember), vergleiche diese Teile und wähle IfcCurtainWall ab, sonst werden Flächen doppelt gezählt.</p>
 </section>
 <section>
-  <h2><span class="nr">3</span>Eigenschaften vergleichen</h2>
+  <h2><span class="nr">3</span><span data-t="s3">Eigenschaften vergleichen</span></h2>
   <div id="felder"></div>
-  <p class="hinweis">Mit „Lage“ wird auch ein verschobenes Element als Änderung gemeldet.</p>
-  <div style="margin-top:10px">Genauigkeit: Längen, Maße und Lage <select id="gen-mm"></select>
-    Flächen <select id="gen-m2"></select></div>
-  <p class="hinweis">Werte werden vor dem Vergleich auf diese Schritte gerundet. Gröber gestellt gelten kleine Abweichungen als gleich.</p>
-  <div class="muted" style="margin-top:10px">Weitere Eigenschaften aus den Property- und Quantity-Sets <span id="anzextra"></span></div>
-  <input type="search" id="suche" placeholder="Eigenschaft suchen, z. B. FireRating">
+  <p class="hinweis" data-t="lage_hinweis">Mit „Lage“ wird auch ein verschobenes Element als Änderung gemeldet.</p>
+  <div style="margin-top:10px"><span data-t="gen_mm">Genauigkeit: Längen, Maße und Lage</span> <select id="gen-mm"></select>
+    <span data-t="gen_m2">Flächen</span> <select id="gen-m2"></select></div>
+  <p class="hinweis" data-t="gen_hinweis">Werte werden vor dem Vergleich auf diese Schritte gerundet. Gröber gestellt gelten kleine Abweichungen als gleich.</p>
+  <div class="muted" style="margin-top:10px"><span data-t="weitere">Weitere Eigenschaften aus den Property- und Quantity-Sets</span> <span id="anzextra"></span></div>
+  <input type="search" id="suche" data-t-ph="suche" placeholder="Eigenschaft suchen, z. B. FireRating">
   <div class="liste" id="props"></div>
   <p class="hinweis" id="propinfo"></p>
 </section>
 </div>
 <section>
-  <h2><span class="nr">4</span>Vergleichen</h2>
-  <button class="haupt" id="vergleichen">Vergleichen</button>
-  <button id="zuruecksetzen">Auswahl auf Standard zurücksetzen</button>
+  <h2><span class="nr">4</span><span data-t="s4">Vergleichen</span></h2>
+  <button class="haupt" id="vergleichen" data-t="vergleichen">Vergleichen</button>
+  <button id="zuruecksetzen" data-t="zuruecksetzen">Auswahl auf Standard zurücksetzen</button>
   <span class="st" id="stver"></span>
   <div class="fehler" id="fehler2"></div>
-  <p class="hinweis" id="bericht" hidden><button id="kopieren">Fehlerbericht kopieren</button> Enthält Versionen und Fehlertext, keine Modellinhalte.</p>
+  <p class="hinweis" id="bericht" hidden><button id="kopieren" data-t="kopieren">Fehlerbericht kopieren</button> <span data-t="bericht">Enthält Versionen und Fehlertext, keine Modellinhalte.</span></p>
 </section>
 </div>
 
 <section id="ergebnis" hidden>
-  <h2>Ergebnis</h2>
+  <h2 data-t="ergebnis">Ergebnis</h2>
   <div class="karten" id="karten"></div>
-  <p><a id="excel" href="/excel" download="staendevergleich.xlsx">Excel-Datei herunterladen</a> <span class="muted">(enthält alle Zeilen und die verwendeten Einstellungen)</span></p>
-  <p><a id="bcf" href="/bcf" download="staendevergleich.bcfzip">BCF-Datei herunterladen</a> <span class="muted" id="bcfinfo"></span></p>
-  <p class="hinweis">Die BCF-Datei (.bcfzip, BCF 2.1) enthält ein Thema je Zeile der Änderungen. Im BCF-fähigen Viewer oder BIM-Programm das Modell laden, die BCF-Datei öffnen und ein Thema wählen: Die Elemente dieser Zeile werden markiert und herangezoomt. Weggefallene Elemente gibt es nur in Stand A, zugefügte nur in Stand B. Das Thema nennt, welches Modell zu laden ist.</p>
+  <p><a id="excel" href="/excel" download="staendevergleich.xlsx" data-t="excel">Excel-Datei herunterladen</a> <span class="muted" data-t="excel_info">(enthält alle Zeilen und die verwendeten Einstellungen)</span></p>
+  <p><a id="bcf" href="/bcf" download="staendevergleich.bcfzip" data-t="bcf">BCF-Datei herunterladen</a> <span class="muted" id="bcfinfo"></span></p>
+  <p class="hinweis" data-t="bcf_hinweis">Die BCF-Datei (.bcfzip, BCF 2.1) enthält ein Thema je Zeile der Änderungen. Im BCF-fähigen Viewer oder BIM-Programm das Modell laden, die BCF-Datei öffnen und ein Thema wählen: Die Elemente dieser Zeile werden markiert und herangezoomt. Entfallene Elemente gibt es nur in Stand A, zugefügte nur in Stand B. Das Thema nennt, welches Modell zu laden ist.</p>
   <div id="hinweise"></div>
-  <h2>3D-Ansicht</h2>
+  <h2 data-t="ansicht3d">3D-Ansicht</h2>
   <div class="leiste">
-    <span class="umschalter" id="modus"><button data-m="A">Stand A</button><button data-m="B">Stand B</button><button data-m="AB" class="an">A und B überlagert</button></span>
-    <button id="zoom-auswahl">Auf Auswahl zoomen</button>
-    <button id="zoom-alles">Alles zeigen</button>
-    <button id="alle-aend" disabled>Alle Änderungen</button>
+    <span class="umschalter" id="modus"><button data-m="A" data-t="standA">Stand A</button><button data-m="B" data-t="standB">Stand B</button><button data-m="AB" class="an" data-t="ueberlagert">A und B überlagert</button></span>
+    <button id="zoom-auswahl" data-t="zoom_auswahl">Auf Auswahl zoomen</button>
+    <button id="zoom-alles" data-t="zoom_alles">Alles zeigen</button>
+    <button id="alle-aend" disabled data-t="alle_aend">Alle Änderungen</button>
     <span class="st" id="st3d"></span>
   </div>
   <div id="ansicht"><div id="meldung3d"></div><div id="hinweis3d" hidden></div><div id="info3d" hidden></div>
-    <div id="legende3d"><i style="background:#cf222e"></i>entfallen (in A)<i style="background:#1a7f37"></i>zugefügt (in B)<i style="background:#f2b705"></i>angeklickt</div></div>
-  <p class="hinweis">Klick auf eine Zeile der Änderungen färbt deren Elemente ein, der Rest wird halbtransparent. Klick auf ein Element zeigt seine Daten. Linke Maustaste dreht, rechte verschiebt, das Mausrad zoomt. Wie in der BCF-Datei sind alle Elemente mit dem Fingerabdruck der Zeile markiert. Überlagert zeigt Stand B als Hintergrund und aus Stand A nur die markierten Elemente.</p>
-  <h2>Änderungen</h2>
+    <div id="legende3d"><i style="background:#cf222e"></i><span data-t="leg_entfallen">entfallen (in A)</span><i style="background:#1a7f37"></i><span data-t="leg_zugefuegt">zugefügt (in B)</span><i style="background:#f2b705"></i><span data-t="leg_angeklickt">angeklickt</span></div></div>
+  <p class="hinweis" data-t="ansicht_hinweis">Klick auf eine Zeile der Änderungen färbt deren Elemente ein, der Rest wird halbtransparent. Klick auf ein Element zeigt seine Daten. Linke Maustaste dreht, rechte verschiebt, das Mausrad zoomt. Wie in der BCF-Datei sind alle Elemente mit dem Fingerabdruck der Zeile markiert. Überlagert zeigt Stand B als Hintergrund und aus Stand A nur die markierten Elemente.</p>
+  <h2 data-t="aenderungen">Änderungen</h2>
   <div id="tab-aend"></div>
-  <h2>Zusammenfassung je Typ</h2>
+  <h2 data-t="zusammenfassung">Zusammenfassung je Typ</h2>
   <div id="tab-zus"></div>
 </section>
 </main>
@@ -441,32 +493,155 @@ td.el details>div{margin-top:4px;max-height:240px;overflow:auto;word-break:break
 <script>
 const $ = s => document.querySelector(s);
 const esc = t => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const hochgeladen = {A:false, B:false};
-let scan = null, extra = new Set(), letzterFehler = '';
+
+// --- Sprache (DE/EN) ------------------------------------------------------------
+// Texte der Oberfläche. Platzhalter {0}, {1} … werden in t() ersetzt.
+const TEXTE = {
+  de: {
+    seitentitel: 'IFC-Stände vergleichen', titel: 'IFC-Stände vergleichen',
+    untertitel: 'Vergleicht zwei Modellstände nach Eigenschaften, unabhängig von GlobalId und Lage. Die Dateien bleiben auf diesem Rechner.',
+    haftung: 'Hilfsmittel ohne Gewähr. Ergebnisse hängen von der Qualität der IFC-Daten ab und sind vor Abrechnung, Nachträgen oder anderen Entscheidungen zu prüfen.',
+    s1: 'Dateien wählen', standA_alt: 'Stand A (älter)', standB_neu: 'Stand B (neuer)', einlesen: 'Dateien einlesen',
+    s2: 'Komponenten (IFC-Klassen)', klassen_hinweis: 'Voreingestellt: IfcPlate, IfcMember, IfcWindow und IfcDoor, soweit vorhanden.',
+    vorhang: 'Das Modell enthält Vorhangfassaden (IfcCurtainWall). Bestehen sie aus Teilen (IfcPlate, IfcMember), vergleiche diese Teile und wähle IfcCurtainWall ab, sonst werden Flächen doppelt gezählt.',
+    s3: 'Eigenschaften vergleichen', lage_hinweis: 'Mit „Lage“ wird auch ein verschobenes Element als Änderung gemeldet.',
+    gen_mm: 'Genauigkeit: Längen, Maße und Lage', gen_m2: 'Flächen',
+    gen_hinweis: 'Werte werden vor dem Vergleich auf diese Schritte gerundet. Gröber gestellt gelten kleine Abweichungen als gleich.',
+    weitere: 'Weitere Eigenschaften aus den Property- und Quantity-Sets', suche: 'Eigenschaft suchen, z. B. FireRating',
+    s4: 'Vergleichen', vergleichen: 'Vergleichen', zuruecksetzen: 'Auswahl auf Standard zurücksetzen',
+    kopieren: 'Fehlerbericht kopieren', kopiert: 'Kopiert', bericht: 'Enthält Versionen und Fehlertext, keine Modellinhalte.',
+    ergebnis: 'Ergebnis', excel: 'Excel-Datei herunterladen', excel_info: '(enthält alle Zeilen und die verwendeten Einstellungen)',
+    bcf: 'BCF-Datei herunterladen',
+    bcf_hinweis: 'Die BCF-Datei (.bcfzip, BCF 2.1) enthält ein Thema je Zeile der Änderungen. Im BCF-fähigen Viewer oder BIM-Programm das Modell laden, die BCF-Datei öffnen und ein Thema wählen: Die Elemente dieser Zeile werden markiert und herangezoomt. Entfallene Elemente gibt es nur in Stand A, zugefügte nur in Stand B. Das Thema nennt, welches Modell zu laden ist.',
+    ansicht3d: '3D-Ansicht', standA: 'Stand A', standB: 'Stand B', ueberlagert: 'A und B überlagert',
+    zoom_auswahl: 'Auf Auswahl zoomen', zoom_alles: 'Alles zeigen', alle_aend: 'Alle Änderungen',
+    leg_entfallen: 'entfallen (in A)', leg_zugefuegt: 'zugefügt (in B)', leg_angeklickt: 'angeklickt',
+    ansicht_hinweis: 'Klick auf eine Zeile der Änderungen färbt deren Elemente ein, der Rest wird halbtransparent. Klick auf ein Element zeigt seine Daten. Linke Maustaste dreht, rechte verschiebt, das Mausrad zoomt. Wie in der BCF-Datei sind alle Elemente mit dem Fingerabdruck der Zeile markiert. Überlagert zeigt Stand B als Hintergrund und aus Stand A nur die markierten Elemente.',
+    aenderungen: 'Änderungen', zusammenfassung: 'Zusammenfassung je Typ',
+    fehler: 'Fehler', fehler_x: 'Fehler: {0}', uebertragen: 'Wird übertragen …', bereit: '{0} ({1} MB) bereit',
+    eingelesen_wird: 'Wird eingelesen …', fertig: 'Fertig.', keine_bauteile: 'Keine Bauteile gefunden.',
+    keine_props: 'Keine Eigenschaften gefunden.', props_verfuegbar: '{0} Eigenschaften verfügbar',
+    props_erste: ', die ersten 300 Treffer werden angezeigt (Suche eingrenzen)', gewaehlt: '({0} gewählt)',
+    keine_zeilen: 'Keine Zeilen.', st_neu: 'Neu', st_weg: 'Entfallen', st_mod: 'Anzahl geändert', alle: 'Alle',
+    alle_k: 'alle {0}', zeilen_angezeigt: '{0} von {1} Zeilen angezeigt, alle stehen in der Excel-Datei.',
+    verglichen_wird: 'Wird verglichen …', hinweise_titel: 'Hinweise zur Datenqualität',
+    k_a: 'Stand A (Elemente)', k_b: 'Stand B (Elemente)', k_unv: 'Unverändert', k_neu: 'Neu', k_weg: 'Entfallen',
+    k_flaeche: 'Fassadenfläche A → B', bcf_themen: '({0} Themen, eines je Zeile der Änderungen)',
+    geo_fehlt: 'Geometrie von Stand {0} ließ sich nicht laden.', geo_rechnet: 'Geometrie wird berechnet …',
+    ansicht_fehlt: 'Die 3D-Ansicht ließ sich nicht laden.', kein_webgl: 'Der Browser kann keine 3D-Grafik (WebGL) anzeigen.',
+    bauteile: 'A: {0}, B: {1} Bauteile', ohne_geo: ', {0} ohne darstellbare Geometrie', keine_geo: 'Keine darstellbare Geometrie gefunden.',
+    i_stand: 'Stand', i_klasse: 'Klasse', i_typ: 'Typ', i_geschoss: 'Geschoss', i_zeile: 'Zeile Nr.', i_keine: 'keine (unverändert)',
+    h_keine: 'Zeile Nr. {0} hat in Stand {1} keine Elemente', h_nur_neu: 'nur zugefügt, {0} Stück in B',
+    h_nur_weg: 'nur entfallen, {0} Stück in A', h_zeige: 'Stand {0} zeigen',
+    excel_datei: 'staendevergleich.xlsx', bcf_datei: 'staendevergleich.bcfzip'
+  },
+  en: {
+    seitentitel: 'Compare IFC models', titel: 'Compare IFC models',
+    untertitel: 'Compares two model versions by their properties, independent of GlobalId and position. The files stay on this computer.',
+    haftung: 'Aid without warranty. Results depend on the quality of the IFC data and must be checked before billing, claims or other decisions.',
+    s1: 'Choose files', standA_alt: 'Model A (older)', standB_neu: 'Model B (newer)', einlesen: 'Read files',
+    s2: 'Components (IFC classes)', klassen_hinweis: 'Preselected: IfcPlate, IfcMember, IfcWindow and IfcDoor, where present.',
+    vorhang: 'The model contains curtain walls (IfcCurtainWall). If they consist of parts (IfcPlate, IfcMember), compare these parts and deselect IfcCurtainWall, otherwise areas are counted twice.',
+    s3: 'Compare properties', lage_hinweis: 'With “Position”, a moved element is also reported as a change.',
+    gen_mm: 'Precision: lengths, dimensions and position', gen_m2: 'areas',
+    gen_hinweis: 'Values are rounded to these steps before comparing. With coarser steps, small deviations count as equal.',
+    weitere: 'More properties from the property and quantity sets', suche: 'Search property, e.g. FireRating',
+    s4: 'Compare', vergleichen: 'Compare', zuruecksetzen: 'Reset selection to default',
+    kopieren: 'Copy error report', kopiert: 'Copied', bericht: 'Contains versions and error text, no model content.',
+    ergebnis: 'Result', excel: 'Download Excel file', excel_info: '(contains all rows and the settings used)',
+    bcf: 'Download BCF file',
+    bcf_hinweis: 'The BCF file (.bcfzip, BCF 2.1) contains one topic per row of the changes. Load the model in a BCF-capable viewer or BIM application, open the BCF file and choose a topic: the elements of this row are selected and zoomed to. Removed elements exist only in model A, added ones only in model B. The topic names which model to load.',
+    ansicht3d: '3D view', standA: 'Model A', standB: 'Model B', ueberlagert: 'A and B overlaid',
+    zoom_auswahl: 'Zoom to selection', zoom_alles: 'Show all', alle_aend: 'All changes',
+    leg_entfallen: 'removed (in A)', leg_zugefuegt: 'added (in B)', leg_angeklickt: 'clicked',
+    ansicht_hinweis: 'Clicking a row of the changes colours its elements, the rest becomes semi-transparent. Clicking an element shows its data. Left mouse button rotates, right pans, the mouse wheel zooms. As in the BCF file, all elements with the fingerprint of the row are marked. Overlaid shows model B as background and only the marked elements of model A.',
+    aenderungen: 'Changes', zusammenfassung: 'Summary by type',
+    fehler: 'Error', fehler_x: 'Error: {0}', uebertragen: 'Uploading …', bereit: '{0} ({1} MB) ready',
+    eingelesen_wird: 'Reading …', fertig: 'Done.', keine_bauteile: 'No building elements found.',
+    keine_props: 'No properties found.', props_verfuegbar: '{0} properties available',
+    props_erste: ', showing the first 300 matches (narrow the search)', gewaehlt: '({0} selected)',
+    keine_zeilen: 'No rows.', st_neu: 'New', st_weg: 'Removed', st_mod: 'Quantity changed', alle: 'All',
+    alle_k: 'all {0}', zeilen_angezeigt: 'Showing {0} of {1} rows, all of them are in the Excel file.',
+    verglichen_wird: 'Comparing …', hinweise_titel: 'Notes on data quality',
+    k_a: 'Model A (elements)', k_b: 'Model B (elements)', k_unv: 'Unchanged', k_neu: 'New', k_weg: 'Removed',
+    k_flaeche: 'Facade area A → B', bcf_themen: '({0} topics, one per row of the changes)',
+    geo_fehlt: 'Could not load the geometry of model {0}.', geo_rechnet: 'Computing geometry …',
+    ansicht_fehlt: 'Could not load the 3D view.', kein_webgl: 'This browser cannot display 3D graphics (WebGL).',
+    bauteile: 'A: {0}, B: {1} building elements', ohne_geo: ', {0} without displayable geometry', keine_geo: 'No displayable geometry found.',
+    i_stand: 'Model', i_klasse: 'Class', i_typ: 'Type', i_geschoss: 'Storey', i_zeile: 'Row no.', i_keine: 'none (unchanged)',
+    h_keine: 'Row no. {0} has no elements in model {1}', h_nur_neu: 'only added, {0} pcs in B',
+    h_nur_weg: 'only removed, {0} pcs in A', h_zeige: 'Show model {0}',
+    excel_datei: 'ifc_comparison.xlsx', bcf_datei: 'ifc_comparison.bcfzip'
+  }
+};
+let sprache = (() => {
+  try { const s = localStorage.getItem('ifcvergleich_sprache'); if (s === 'de' || s === 'en') return s; } catch (e) {}
+  return (navigator.language || 'de').toLowerCase().startsWith('de') ? 'de' : 'en';
+})();
+const t = (k, ...a) => (TEXTE[sprache][k] ?? TEXTE.de[k] ?? k).replace(/\{(\d)\}/g, (_, i) => a[i]);
+const ort = () => sprache === 'en' ? 'en-GB' : 'de-DE';
+const lang = () => 'lang=' + sprache;
+
+function beschrifte() {
+  document.documentElement.lang = sprache;
+  document.title = t('seitentitel');
+  document.querySelectorAll('[data-t]').forEach(e => { e.textContent = t(e.dataset.t); });
+  document.querySelectorAll('[data-t-ph]').forEach(e => { e.placeholder = t(e.dataset.tPh); });
+  document.querySelectorAll('#sprache button').forEach(b => b.classList.toggle('an', b.dataset.l === sprache));
+  $('#excel').setAttribute('download', t('excel_datei'));
+  $('#bcf').setAttribute('download', t('bcf_datei'));
+}
+
+async function setzeSprache(s) {
+  if (s === sprache) return;
+  sprache = s;
+  try { localStorage.setItem('ifcvergleich_sprache', s); } catch (e) {}
+  beschrifte();
+  for (const p of ['A', 'B']) zeigeDatei(p);
+  if (steinText) $('#stein').textContent = t(steinText);
+  if (scan) zeichne(true);
+  zeigeAnsichtStatus();
+  if (ergebnis) {   // Ergebnis, Excel und BCF in der neuen Sprache, ohne die IFC-Dateien neu einzulesen
+    try { zeigeErgebnis(await post('/sprache?' + lang())); }
+    catch (e) { $('#fehler2').textContent = e.message; }
+  }
+}
+$('#sprache').onclick = e => { if (e.target.dataset.l) setzeSprache(e.target.dataset.l); };
+
+const hochgeladen = {A:false, B:false}, dateiInfo = {A:null, B:null};
+let scan = null, extra = new Set(), letzterFehler = '', steinText = '', ergebnis = null;
 $('#kopieren').onclick = () => {
-  const b = ['IFC-Vergleich Fehlerbericht', 'Browser: ' + navigator.userAgent,
+  const b = ['IFC-Vergleich Fehlerbericht / error report', 'Browser: ' + navigator.userAgent,
     'Versionen: ' + JSON.stringify(scan ? scan.versionen : {}), 'Fehler: ' + letzterFehler].join('\n');
-  navigator.clipboard.writeText(b).then(() => { $('#kopieren').textContent = 'Kopiert'; });
+  navigator.clipboard.writeText(b).then(() => { $('#kopieren').textContent = t('kopiert'); });
 };
 
 async function post(url, body, roh) {
   const r = await fetch(url, {method:'POST', body: roh ? body : JSON.stringify(body || {})});
   const j = await r.json();
-  if (!r.ok) throw new Error(j.fehler || 'Fehler');
+  if (!r.ok) throw new Error(j.fehler || t('fehler'));
   return j;
 }
 
+function zeigeDatei(platz) {
+  const st = $('#st' + platz.toLowerCase()), i = dateiInfo[platz];
+  st.textContent = !i ? '' : i.status === 'laedt' ? t('uebertragen')
+    : i.status === 'fehler' ? t('fehler_x', i.text)
+    : t('bereit', i.name, (i.size / 1048576).toLocaleString(ort(), {minimumFractionDigits: 1, maximumFractionDigits: 1}));
+}
+
 async function laden(platz, datei) {
-  const st = $('#st' + platz.toLowerCase());
   hochgeladen[platz] = false;
   $('#einlesen').disabled = true;
-  if (!datei) { st.textContent = ''; return; }
-  st.textContent = 'Wird übertragen …';
+  dateiInfo[platz] = datei ? {status: 'laedt'} : null;
+  zeigeDatei(platz);
+  if (!datei) return;
   try {
-    await post('/upload?slot=' + platz + '&name=' + encodeURIComponent(datei.name), datei, true);
-    st.textContent = datei.name + ' (' + (datei.size / 1048576).toFixed(1) + ' MB) bereit';
+    await post('/upload?slot=' + platz + '&name=' + encodeURIComponent(datei.name) + '&' + lang(), datei, true);
+    dateiInfo[platz] = {status: 'bereit', name: datei.name, size: datei.size};
     hochgeladen[platz] = true;
-  } catch (e) { st.textContent = 'Fehler: ' + e.message; }
+  } catch (e) { dateiInfo[platz] = {status: 'fehler', text: e.message}; }
+  zeigeDatei(platz);
   $('#einlesen').disabled = !(hochgeladen.A && hochgeladen.B);
 }
 $('#fa').onchange = e => laden('A', e.target.files[0]);
@@ -474,20 +649,19 @@ $('#fb').onchange = e => laden('B', e.target.files[0]);
 
 $('#einlesen').onclick = async () => {
   $('#fehler1').textContent = '';
-  $('#stein').textContent = 'Wird eingelesen …';
+  steinText = 'eingelesen_wird'; $('#stein').textContent = t(steinText);
   $('#einlesen').disabled = true;
   try {
-    scan = await post('/scan');
+    scan = await post('/scan?' + lang());
     extra = new Set();
     zeichne();
     const vf = [scan.A.vorhangfassaden, scan.B.vorhangfassaden].filter(v => v && v.anzahl);
     $('#vorhang').hidden = !vf.length;
-    if (vf.length) $('#vorhang').textContent = 'Das Modell enthält Vorhangfassaden (IfcCurtainWall). Bestehen sie aus Teilen (IfcPlate, IfcMember), vergleiche diese Teile und wähle IfcCurtainWall ab, sonst werden Flächen doppelt gezählt.';
     $('#einstellungen').hidden = false;
-    $('#stein').textContent = 'Fertig.';
+    steinText = 'fertig'; $('#stein').textContent = t(steinText);
   } catch (e) {
     $('#fehler1').textContent = e.message;
-    $('#stein').textContent = '';
+    steinText = ''; $('#stein').textContent = '';
   }
   $('#einlesen').disabled = false;
 };
@@ -496,22 +670,30 @@ function klassenAuswahl() {
   return [...document.querySelectorAll('#klassen input:checked')].map(i => i.value);
 }
 
-function zeichne(zuruecksetzen) {
+// behalten: nur neu beschriften (Sprachwechsel), die aktuelle Auswahl bleibt
+function zeichne(behalten) {
+  const alt = behalten ? {
+    klassen: new Set(klassenAuswahl()),
+    felder: new Set([...document.querySelectorAll('#felder input:checked')].map(i => i.dataset.feld)),
+    mm: $('#gen-mm').value, m2: $('#gen-m2').value, suche: $('#suche').value} : null;
   const anz = k => (scan.A.klassen[k] || 0) + (scan.B.klassen[k] || 0);
   const alle = [...new Set([...Object.keys(scan.A.klassen), ...Object.keys(scan.B.klassen)])].sort((a, b) => anz(b) - anz(a));
+  const klasseAn = k => alt ? alt.klassen.has(k) : scan.standard_klassen.includes(k);
   $('#klassen').innerHTML = alle.map(k =>
-    `<label class="chk"><input type="checkbox" value="${esc(k)}" ${scan.standard_klassen.includes(k) ? 'checked' : ''}> ${esc(k)}
+    `<label class="chk"><input type="checkbox" value="${esc(k)}" ${klasseAn(k) ? 'checked' : ''}> ${esc(k)}
      <span class="muted">A: ${scan.A.klassen[k] || 0} · B: ${scan.B.klassen[k] || 0}</span></label>`).join('')
-    || '<span class="muted">Keine Bauteile gefunden.</span>';
-  const zahl = v => String(v).replace('.', ',');
+    || `<span class="muted">${t('keine_bauteile')}</span>`;
+  const zahl = v => sprache === 'en' ? String(v) : String(v).replace('.', ',');
+  const genAn = (art, v) => alt ? String(v) === alt[art] : v === scan.genauigkeit.standard[art];
   $('#gen-mm').innerHTML = scan.genauigkeit.mm.map(v =>
-    `<option value="${v}" ${v === scan.genauigkeit.standard.mm ? 'selected' : ''}>${zahl(v)} mm</option>`).join('');
+    `<option value="${v}" ${genAn('mm', v) ? 'selected' : ''}>${zahl(v)} mm</option>`).join('');
   $('#gen-m2').innerHTML = scan.genauigkeit.m2.map(v =>
-    `<option value="${v}" ${v === scan.genauigkeit.standard.m2 ? 'selected' : ''}>${zahl(v)} m²</option>`).join('');
-  $('#felder').innerHTML = scan.basisfelder.map(([k, l]) =>
-    `<label class="chk"><input type="checkbox" data-feld="${esc(k)}" ${scan.standard_felder.includes(k) ? 'checked' : ''}> ${esc(l)}</label>`).join('');
-  $('#suche').value = '';
-  extra = new Set();
+    `<option value="${v}" ${genAn('m2', v) ? 'selected' : ''}>${zahl(v)} m²</option>`).join('');
+  const feldAn = k => alt ? alt.felder.has(k) : scan.standard_felder.includes(k);
+  $('#felder').innerHTML = scan.basisfelder[sprache].map(([k, l]) =>
+    `<label class="chk"><input type="checkbox" data-feld="${esc(k)}" ${feldAn(k) ? 'checked' : ''}> ${esc(l)}</label>`).join('');
+  $('#suche').value = alt ? alt.suche : '';
+  if (!alt) extra = new Set();
   zeichneProps();
 }
 
@@ -519,6 +701,10 @@ function verfuegbareProps() {
   const s = new Set();
   for (const k of klassenAuswahl()) for (const m of ['A', 'B']) (scan[m].props[k] || []).forEach(p => s.add(p));
   return [...s].sort();
+}
+
+function zeigeAnzExtra() {
+  $('#anzextra').textContent = extra.size ? t('gewaehlt', extra.size) : '';
 }
 
 function zeichneProps() {
@@ -529,9 +715,9 @@ function zeichneProps() {
   const zeig = treffer.slice(0, 300);
   $('#props').innerHTML = zeig.map(p =>
     `<label class="chk"><input type="checkbox" data-prop="${esc(p)}" ${extra.has(p) ? 'checked' : ''}> ${esc(p)}</label>`).join('')
-    || '<span class="muted">Keine Eigenschaften gefunden.</span>';
-  $('#propinfo').textContent = alle.length + ' Eigenschaften verfügbar' + (treffer.length > zeig.length ? ', die ersten 300 Treffer werden angezeigt (Suche eingrenzen)' : '') + '.';
-  $('#anzextra').textContent = extra.size ? '(' + extra.size + ' gewählt)' : '';
+    || `<span class="muted">${t('keine_props')}</span>`;
+  $('#propinfo').textContent = t('props_verfuegbar', alle.length) + (treffer.length > zeig.length ? t('props_erste') : '') + '.';
+  zeigeAnzExtra();
 }
 
 $('#klassen').onchange = zeichneProps;
@@ -540,64 +726,73 @@ $('#props').onchange = e => {
   const p = e.target.dataset.prop;
   if (p === undefined) return;
   e.target.checked ? extra.add(p) : extra.delete(p);
-  $('#anzextra').textContent = extra.size ? '(' + extra.size + ' gewählt)' : '';
+  zeigeAnzExtra();
 };
 $('#zuruecksetzen').onclick = () => { if (scan) zeichne(); };
 
 function wert(v) {
   if (v === null || v === undefined) return '–';
-  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toLocaleString('de-DE', {maximumFractionDigits: 3});
+  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toLocaleString(ort(), {maximumFractionDigits: 3});
   return esc(v);
 }
 
-function tabelle(t, ziel) {
-  if (!t.gesamt) { $(ziel).innerHTML = '<p class="muted">Keine Zeilen.</p>'; return; }
-  const ia = t.spalten.indexOf('Stück A'), ib = t.spalten.indexOf('Stück B'), mitStatus = ia >= 0 && ib >= 0 && t.spalten.indexOf('Nr') >= 0;
-  const status = z => z[ia] === 0 ? ['neu', 'Neu'] : z[ib] === 0 ? ['weg', 'Entfallen'] : ['mod', 'Anzahl geändert'];
-  const kopf = (mitStatus ? '<th>Status</th>' : '') + t.spalten.map(s => `<th>${esc(s)}</th>`).join('');
-  const ie = t.spalten.indexOf('Elemente');
+function tabelle(tab, ziel) {
+  if (!tab.gesamt) { $(ziel).innerHTML = `<p class="muted">${t('keine_zeilen')}</p>`; return; }
+  // Spalten über die internen Namen finden, die Überschriften hängen von der Sprache ab
+  const sp = tab.schluessel || tab.spalten;
+  const ia = sp.indexOf('Stueck A'), ib = sp.indexOf('Stueck B'), inr = sp.indexOf('Nr'), ie = sp.indexOf('Elemente');
+  const mitStatus = ia >= 0 && ib >= 0 && inr >= 0;
+  const status = z => z[ia] === 0 ? 'neu' : z[ib] === 0 ? 'weg' : 'mod';
+  const kopf = (mitStatus ? '<th>Status</th>' : '') + tab.spalten.map(s => `<th>${esc(s)}</th>`).join('');
   const zelle = (v, i) => {
     if (i === ie && typeof v === 'string') {
       const k = v.split(', ');
-      if (k.length > 6) return `<td class="el"><details><summary>${esc(k.slice(0, 6).join(', '))} … (alle ${k.length})</summary><div>${esc(v)}</div></details></td>`;
+      if (k.length > 6) return `<td class="el"><details><summary>${esc(k.slice(0, 6).join(', '))} … (${t('alle_k', k.length)})</summary><div>${esc(v)}</div></details></td>`;
     }
     return `<td class="${typeof v === 'number' ? 'z' : ''}">${wert(v)}</td>`;
   };
-  const inr = t.spalten.indexOf('Nr');
-  const zeilen = t.zeilen.map(z => (inr >= 0 ? `<tr data-nr="${z[inr]}"${mitStatus ? ` data-st="${status(z)[0]}"` : ''}>` : '<tr>')
-    + (mitStatus ? `<td><span class="pill p-${status(z)[0]}">${status(z)[1]}</span></td>` : '') + z.map(zelle).join('') + '</tr>').join('');
-  const anz = s => t.zeilen.filter(z => !s || status(z)[0] === s).length;
-  const chips = mitStatus ? '<div class="chips">' + [['', 'Alle'], ['neu', 'Neu'], ['weg', 'Entfallen'], ['mod', 'Anzahl geändert']]
+  const zeilen = tab.zeilen.map(z => (inr >= 0 ? `<tr data-nr="${z[inr]}"${mitStatus ? ` data-st="${status(z)}"` : ''}>` : '<tr>')
+    + (mitStatus ? `<td><span class="pill p-${status(z)}">${t('st_' + status(z))}</span></td>` : '') + z.map(zelle).join('') + '</tr>').join('');
+  const anz = s => tab.zeilen.filter(z => !s || status(z) === s).length;
+  const chips = mitStatus ? '<div class="chips">' + [['', t('alle')], ['neu', t('st_neu')], ['weg', t('st_weg')], ['mod', t('st_mod')]]
     .map(([s, n], i) => `<button type="button" data-f="${s}"${i ? '' : ' class="an"'}>${n} ${anz(s)}</button>`).join('') + '</div>' : '';
   $(ziel).innerHTML = chips + `<div class="tab"><table><thead><tr>${kopf}</tr></thead><tbody>${zeilen}</tbody></table></div>`
-    + (t.gesamt > t.zeilen.length ? `<p class="hinweis">${t.zeilen.length} von ${t.gesamt} Zeilen angezeigt, alle stehen in der Excel-Datei.</p>` : '');
+    + (tab.gesamt > tab.zeilen.length ? `<p class="hinweis">${t('zeilen_angezeigt', tab.zeilen.length, tab.gesamt)}</p>` : '');
   $(ziel).querySelectorAll('.chips button').forEach(b => b.onclick = () => {
     $(ziel).querySelectorAll('.chips button').forEach(x => x.classList.toggle('an', x === b));
     $(ziel).querySelectorAll('tbody tr').forEach(r => r.hidden = !!b.dataset.f && r.dataset.st !== b.dataset.f);
   });
 }
 
+function zeigeErgebnis(r) {
+  ergebnis = r;
+  $('#hinweise').innerHTML = r.hinweise.length ? `<h2>${t('hinweise_titel')}</h2>` + r.hinweise.map(([s, x]) => `<p class="${s === 'Warnung' ? 'fehler' : 'hinweis'}">${s === 'Warnung' ? '⚠ ' : ''}${esc(x)}</p>`).join('') : '';
+  const k = r.kennzahlen, d = k.flaeche_b - k.flaeche_a, f = v => v.toLocaleString(ort(), {maximumFractionDigits: 2});
+  $('#karten').innerHTML = [
+    [t('k_a'), k.anzahl_a, ''], [t('k_b'), k.anzahl_b, ''],
+    [t('k_unv'), k.unveraendert, ''], [t('k_neu'), '+' + k.zugefuegt, 'plus'], [t('k_weg'), '−' + k.weggefallen, 'minus'],
+    [t('k_flaeche'), f(k.flaeche_a) + ' → ' + f(k.flaeche_b) + ' m²', d >= 0 ? 'plus' : 'minus']
+  ].map(([titel, w, c]) => `<div class="karte">${titel}<b class="${c}">${w}</b></div>`).join('');
+  $('#bcfinfo').textContent = t('bcf_themen', r.bcf_themen);
+  $('#bcf').hidden = !r.bcf_themen;
+  tabelle(r.aenderungen, '#tab-aend');
+  tabelle(r.zusammenfassung, '#tab-zus');
+  // Auswahl einer Zeile nach dem Neuzeichnen wieder markieren
+  document.querySelectorAll('#tab-aend tbody tr').forEach(tr => tr.classList.toggle('gewaehlt', gewaehlteZeile !== null && +tr.dataset.nr === gewaehlteZeile));
+  pruefeHinweis();
+}
+
 $('#vergleichen').onclick = async () => {
   $('#fehler2').textContent = '';
   const klassen = klassenAuswahl();
   const felder = [...document.querySelectorAll('#felder input:checked')].map(i => i.dataset.feld).concat([...extra]);
-  $('#stver').textContent = 'Wird verglichen …';
+  $('#stver').textContent = t('verglichen_wird');
   $('#vergleichen').disabled = true;
   try {
     const genauigkeit = {mm: +$('#gen-mm').value, m2: +$('#gen-m2').value};
-    const r = await post('/vergleiche', {klassen, felder, genauigkeit});
-    $('#hinweise').innerHTML = r.hinweise.length ? '<h2>Hinweise zur Datenqualität</h2>' + r.hinweise.map(([s, x]) => `<p class="${s === 'Warnung' ? 'fehler' : 'hinweis'}">${s === 'Warnung' ? '⚠ ' : ''}${esc(x)}</p>`).join('') : '';
-    const k = r.kennzahlen, d = k.flaeche_b - k.flaeche_a;
-    $('#karten').innerHTML = [
-      ['Stand A (Elemente)', k.anzahl_a, ''], ['Stand B (Elemente)', k.anzahl_b, ''],
-      ['Unverändert', k.unveraendert, ''], ['Neu', '+' + k.zugefuegt, 'plus'], ['Entfallen', '−' + k.weggefallen, 'minus'],
-      ['Fassadenfläche A → B', k.flaeche_a.toLocaleString('de-DE', {maximumFractionDigits: 2}) + ' → ' + k.flaeche_b.toLocaleString('de-DE', {maximumFractionDigits: 2}) + ' m²',
-       d >= 0 ? 'plus' : 'minus']
-    ].map(([t, w, c]) => `<div class="karte">${t}<b class="${c}">${w}</b></div>`).join('');
-    $('#bcfinfo').textContent = '(' + r.bcf_themen + ' Themen, eines je Zeile der Änderungen)';
-    $('#bcf').hidden = !r.bcf_themen;
-    tabelle(r.aenderungen, '#tab-aend');
-    tabelle(r.zusammenfassung, '#tab-zus');
+    const r = await post('/vergleiche?' + lang(), {klassen, felder, genauigkeit, sprache});
+    gewaehlteZeile = null;
+    zeigeErgebnis(r);
     $('#ergebnis').hidden = false;
     ladeAnsicht(r.gruppen);
     $('#ergebnis').scrollIntoView({behavior: 'smooth'});
@@ -611,49 +806,56 @@ $('#vergleichen').onclick = async () => {
 };
 
 // --- 3D-Ansicht ---------------------------------------------------------------
-let ansicht = null, gewaehlteZeile = null, ansichtGruppen = {}, ansichtModus = 'AB';
+let ansicht = null, gewaehlteZeile = null, ansichtGruppen = {}, ansichtModus = 'AB', ansichtStatus = null, letzteInfo = null;
 
 async function holeStand(stand) {
-  const k = await fetch('/ansicht?stand=' + stand);
+  const k = await fetch('/ansicht?stand=' + stand + '&' + lang());
   const kopf = await k.json();
-  if (!k.ok) throw new Error(kopf.fehler || 'Fehler');
-  const b = await fetch('/ansicht.bin?stand=' + stand);
-  if (!b.ok) throw new Error('Geometrie von Stand ' + stand + ' ließ sich nicht laden.');
+  if (!k.ok) throw new Error(kopf.fehler || t('fehler'));
+  const b = await fetch('/ansicht.bin?stand=' + stand + '&' + lang());
+  if (!b.ok) throw new Error(t('geo_fehlt', stand));
   return {kopf, puffer: await b.arrayBuffer()};
 }
 
+// Statuszeile und Meldung der 3D-Ansicht, sprachunabhängig gespeichert
+function zeigeAnsichtStatus() {
+  const s = ansichtStatus;
+  $('#st3d').textContent = !s ? '' : s.art === 'rechnet' ? t('geo_rechnet')
+    : s.art === 'fertig' ? t('bauteile', s.a, s.b) + (s.ohne ? t('ohne_geo', s.ohne) : '') : '';
+  $('#meldung3d').textContent = !s ? '' : s.art === 'fehler' ? (s.schluessel ? t(s.schluessel) : s.text)
+    : s.art === 'fertig' && !(s.a + s.b) ? t('keine_geo') : '';
+  zeigeInfo(letzteInfo);
+}
+
 async function ladeAnsicht(gruppen) {
-  const st = $('#st3d'), meldung = $('#meldung3d');
-  st.textContent = 'Geometrie wird berechnet …';
-  meldung.textContent = '';
+  ansichtStatus = {art: 'rechnet'}; zeigeAnsichtStatus();
   ansichtGruppen = {};
   waehleZeile(null, true);
   try {
     if (!ansicht) {
       const modul = await import('/web/ansicht.js').catch(() => {
-        throw new Error('Die 3D-Ansicht ließ sich nicht laden.');
+        throw Object.assign(new Error(t('ansicht_fehlt')), {schluessel: 'ansicht_fehlt'});
       });
       try { ansicht = modul.erstelle($('#ansicht'), zeigeInfo); }
-      catch (e) { throw new Error('Der Browser kann keine 3D-Grafik (WebGL) anzeigen.'); }
+      catch (e) { throw Object.assign(new Error(t('kein_webgl')), {schluessel: 'kein_webgl'}); }
     }
     const [A, B] = await Promise.all([holeStand('A'), holeStand('B')]);
     ansicht.setze({A, B, gruppen});
     ansichtGruppen = gruppen || {};
-    const n = A.kopf.elemente.length + B.kopf.elemente.length, ohne = A.kopf.ohne_geometrie + B.kopf.ohne_geometrie;
-    st.textContent = 'A: ' + A.kopf.elemente.length + ', B: ' + B.kopf.elemente.length + ' Bauteile'
-      + (ohne ? ', ' + ohne + ' ohne darstellbare Geometrie' : '');
-    if (!n) meldung.textContent = 'Keine darstellbare Geometrie gefunden.';
+    ansichtStatus = {art: 'fertig', a: A.kopf.elemente.length, b: B.kopf.elemente.length,
+                     ohne: A.kopf.ohne_geometrie + B.kopf.ohne_geometrie};
   } catch (e) {
-    st.textContent = '';
-    meldung.textContent = e.message;
+    ansichtStatus = {art: 'fehler', text: e.message, schluessel: e.schluessel};
   }
+  zeigeAnsichtStatus();
 }
 
 function zeigeInfo(info) {
+  letzteInfo = info;
   const box = $('#info3d');
   if (!info) { box.hidden = true; return; }
-  const z = [['Stand', info.stand], ['GlobalId', info.g], ['Tag', info.tag], ['Klasse', info.k], ['Typ', info.typ],
-             ['Geschoss', info.geschoss], ['Zeile Nr.', info.zeilen.length ? info.zeilen.join(', ') : 'keine (unverändert)']];
+  const z = [[t('i_stand'), info.stand], ['GlobalId', info.g], ['Tag', info.tag], [t('i_klasse'), info.k], [t('i_typ'), info.typ],
+             [t('i_geschoss'), info.geschoss], [t('i_zeile'), info.zeilen.length ? info.zeilen.join(', ') : t('i_keine')]];
   box.innerHTML = '<table>' + z.map(([a, b]) => `<tr><td class="muted">${a}</td><td>${b === null || b === undefined || b === '' ? '–' : esc(b)}</td></tr>`).join('') + '</table>';
   box.hidden = false;
 }
@@ -693,12 +895,14 @@ function pruefeHinweis() {
   const m = ansichtModus;
   if (!z || m === 'AB' || z[m].length) { box.hidden = true; return; }
   const andere = m === 'A' ? 'B' : 'A';
-  box.innerHTML = `Zeile Nr. ${gewaehlteZeile} hat in Stand ${m} keine Elemente`
-    + ` (${m === 'A' ? 'nur zugefügt, ' + z.B.length + ' Stück in B' : 'nur entfallen, ' + z.A.length + ' Stück in A'}).<br>`
-    + `<button data-m="${andere}">Stand ${andere} zeigen</button><button data-m="AB">A und B überlagert</button>`;
+  box.innerHTML = t('h_keine', gewaehlteZeile, m)
+    + ` (${m === 'A' ? t('h_nur_neu', z.B.length) : t('h_nur_weg', z.A.length)}).<br>`
+    + `<button data-m="${andere}">${t('h_zeige', andere)}</button><button data-m="AB">${t('ueberlagert')}</button>`;
   box.hidden = false;
 }
 $('#hinweis3d').onclick = e => { if (e.target.dataset.m) setzeModus(e.target.dataset.m); };
+
+beschrifte();
 </script>
 </body>
 </html>

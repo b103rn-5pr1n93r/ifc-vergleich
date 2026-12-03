@@ -1,6 +1,6 @@
 # IFC-Stände vergleichen
 
-Version 1.4
+Version 1.5 · **[English version of this README](README.en.md)**
 
 Vergleicht zwei IFC-Modellstände (z. B. einer Fassade) nach Eigenschaften und zeigt, was zugefügt wurde und was entfallen ist, samt Mengendifferenz. Die Zuordnung läuft über Eigenschaften, nicht über die GlobalId.
 
@@ -17,7 +17,7 @@ Vergleicht zwei IFC-Modellstände (z. B. einer Fassade) nach Eigenschaften und z
 Die 3D-Ansicht (three.js) ist in `vergleich_app.py` eingebettet, `vergleich_app.py` und `vergleiche_staende.py` genügen also. Liegt der Ordner `web` daneben, werden dessen Dateien verwendet (zum Bearbeiten; danach `python vergleich_app.py --einbetten`).
 
 Manuell: `python -m pip install -r requirements.txt` und `python vergleich_app.py`.
-Kommandozeile ohne Oberfläche: `python vergleiche_staende.py A.ifc B.ifc`.
+Kommandozeile ohne Oberfläche: `python vergleiche_staende.py A.ifc B.ifc` (englische Ausgabe mit `--en`).
 
 ## Ausprobieren mit Testmodellen
 
@@ -39,6 +39,8 @@ Python 3.13, IfcOpenShell 0.9.0, pandas 3.0, openpyxl 3.1 unter Linux. Die Start
 Die Dateien werden nur an das Programm auf diesem Rechner übertragen (Adresse 127.0.0.1) und beim Beenden aus dem temporären Ordner gelöscht. Nichts wird ins Internet gesendet.
 
 ## Bedienung
+
+Oben rechts lässt sich die Sprache umschalten (DE/EN). Die Wahl gilt auch für die Excel- und die BCF-Datei; nach einem Vergleich werden beide ohne erneutes Einlesen in der neuen Sprache erzeugt.
 
 1. Stand A und Stand B wählen, „Dateien einlesen“.
 2. Komponenten (IFC-Klassen) wählen. Voreinstellung: IfcPlate, IfcMember, IfcWindow, IfcDoor.

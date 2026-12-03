@@ -2,6 +2,7 @@
 
 Als Programm mit Oberfläche:   python vergleich_app.py
 Auf der Kommandozeile:         python vergleiche_staende.py Stand_A.ifc Stand_B.ifc
+Englische Ausgabe:             python vergleiche_staende.py --en Stand_A.ifc Stand_B.ifc
 
 Jedes Element bekommt einen Fingerabdruck aus den gewählten Vergleichsfeldern
 (Standard: Klasse, Typ, Geschoss, Fläche, Länge, Maße). Für jeden Fingerabdruck wird
@@ -25,9 +26,20 @@ from collections import Counter, defaultdict
 
 import pandas as pd
 
-VERSION = "1.4"
-HAFTUNGSHINWEIS = ("Hilfsmittel ohne Gewähr. Die Ergebnisse hängen von der Qualität der IFC-Daten ab "
-                   "und sind vor Abrechnung, Nachträgen oder anderen Entscheidungen zu prüfen.")
+VERSION = "1.5"
+SPRACHEN = ("de", "en")
+HAFTUNGSHINWEISE = {
+    "de": ("Hilfsmittel ohne Gewähr. Die Ergebnisse hängen von der Qualität der IFC-Daten ab "
+           "und sind vor Abrechnung, Nachträgen oder anderen Entscheidungen zu prüfen."),
+    "en": ("Aid without warranty. The results depend on the quality of the IFC data and must be "
+           "checked before billing, claims or other decisions."),
+}
+HAFTUNGSHINWEIS = HAFTUNGSHINWEISE["de"]
+
+
+def sprache_von(sprache):
+    """Gültiger Sprachcode ("de" oder "en"), sonst "de"."""
+    return sprache if sprache in SPRACHEN else "de"
 
 STANDARD_KLASSEN = ["IfcPlate", "IfcMember", "IfcWindow", "IfcDoor"]
 KLASSEN = STANDARD_KLASSEN
@@ -51,6 +63,17 @@ BASISFELDER = [("Klasse", "IFC-Klasse"), ("Typ", "Typ"), ("Geschoss", "Geschoss"
                ("ObjectType", "Objekttyp (ObjectType)"),
                ("Material", "Material"),
                ("Uebergeordnet", "Übergeordnetes Element (z. B. Vorhangfassade)")]
+BASISFELDER_EN = [("Klasse", "IFC class"), ("Typ", "Type"), ("Geschoss", "Storey"),
+                  ("Flaeche_m2", "Area"), ("Laenge_m", "Length"),
+                  ("Masse", "Dimensions (sorted)"), ("Lage", "Position (x, y, z)"),
+                  ("PredefinedType", "Predefined type (PredefinedType)"),
+                  ("ObjectType", "Object type (ObjectType)"),
+                  ("Material", "Material"),
+                  ("Uebergeordnet", "Parent element (e.g. curtain wall)")]
+
+
+def basisfelder(sprache="de"):
+    return BASISFELDER_EN if sprache == "en" else BASISFELDER
 BASIS_SCHLUESSEL = {"Klasse", "Typ", "Geschoss", "Flaeche_m2", "Laenge_m", "Masse", "x", "y", "z"} | set(OPTIONALE_FELDER)
 GEOMETRIEFELDER = {"Masse", "x", "y", "z"}
 SCAN_STICHPROBE = 500  # Elemente je Klasse, aus denen die verfügbaren Eigenschaften gelesen werden
@@ -63,7 +86,7 @@ def versionen():
             modul = __import__(name)
             v[name] = str(getattr(modul, "version", None) or getattr(modul, "__version__", "?"))
         except Exception:
-            v[name] = "nicht installiert"
+            v[name] = "nicht installiert / not installed"
     return v
 
 
@@ -276,14 +299,14 @@ def raster(v, schritt):
     return round(round(v / schritt) * schritt, 6)
 
 
-def wert(d, feld, genauigkeit=None):
+def wert(d, feld, genauigkeit=None, sprache="de"):
     g = genauigkeit or STANDARD_GENAUIGKEIT
     meter = g["mm"] / 1000.0
     if feld == "Masse":
         maße = [d["dx"], d["dy"], d["dz"]]
         if None in maße:
             return None
-        return " × ".join(mm_text(raster(m, meter) * 1000) for m in sorted(maße))
+        return " × ".join(mm_text(raster(m, meter) * 1000, sprache) for m in sorted(maße))
     v = d.get(feld)
     if isinstance(v, float):
         if feld == "Flaeche_m2":
@@ -296,14 +319,16 @@ def wert(d, feld, genauigkeit=None):
     return v
 
 
-def mm_text(v):
-    """Millimeter deutsch: Tausenderpunkt, Dezimalkomma (z. B. 1.150 oder 12,5)."""
+def mm_text(v, sprache="de"):
+    """Millimeter deutsch: Tausenderpunkt, Dezimalkomma (z. B. 1.150 oder 12,5),
+    englisch: Tausenderkomma, Dezimalpunkt (1,150 oder 12.5)."""
     t = ("%.1f" % v).rstrip("0").rstrip(".")
     ganz, _, rest = t.partition(".")
     neg = ganz.startswith("-")
     ganz = ganz.lstrip("-")
-    ganz = "{:,}".format(int(ganz)).replace(",", ".")
-    return ("-" if neg else "") + ganz + ("," + rest if rest else "")
+    tausender, dezimal = (",", ".") if sprache == "en" else (".", ",")
+    ganz = "{:,}".format(int(ganz)).replace(",", tausender)
+    return ("-" if neg else "") + ganz + (dezimal + rest if rest else "")
 
 
 # Spaltenköpfe für Anzeige und Excel (intern bleiben die ASCII-Namen)
@@ -311,20 +336,30 @@ KOPF = {"Flaeche_m2": "Fläche m²", "Laenge_m": "Länge m", "Masse": "Maße mm"
         "Stueck B": "Stück B", "Stueck Diff": "Stück Diff.", "Differenz": "Diff.",
         "Flaeche_m2 A": "Fläche m² A", "Flaeche_m2 B": "Fläche m² B", "Flaeche_m2 Diff": "Fläche m² Diff.",
         "Laenge_m A": "Länge m A", "Laenge_m B": "Länge m B", "Laenge_m Diff": "Länge m Diff."}
+KOPF_EN = {"Nr": "No.", "Klasse": "Class", "Typ": "Type", "Geschoss": "Storey", "Flaeche_m2": "Area m²",
+           "Laenge_m": "Length m", "Masse": "Dimensions mm", "Uebergeordnet": "Parent element",
+           "Stueck A": "Qty A", "Stueck B": "Qty B", "Stueck Diff": "Qty diff.", "Differenz": "Diff.",
+           "Elemente": "Elements", "Stand": "Model",
+           "Flaeche_m2 A": "Area m² A", "Flaeche_m2 B": "Area m² B", "Flaeche_m2 Diff": "Area m² diff.",
+           "Laenge_m A": "Length m A", "Laenge_m B": "Length m B", "Laenge_m Diff": "Length m diff."}
 
 
-def anzeige(df):
-    return df.rename(columns=KOPF)
+def kopf(sprache="de"):
+    return KOPF_EN if sprache == "en" else KOPF
 
 
-def fingerabdruck(d, felder, genauigkeit=None):
-    return tuple(wert(d, f, genauigkeit) for f in felder)
+def anzeige(df, sprache="de"):
+    return df.rename(columns=kopf(sprache))
 
 
-def zaehle(daten, felder, genauigkeit=None):
+def fingerabdruck(d, felder, genauigkeit=None, sprache="de"):
+    return tuple(wert(d, f, genauigkeit, sprache) for f in felder)
+
+
+def zaehle(daten, felder, genauigkeit=None, sprache="de"):
     gruppen = defaultdict(list)
     for d in daten.values():
-        gruppen[fingerabdruck(d, felder, genauigkeit)].append(d)
+        gruppen[fingerabdruck(d, felder, genauigkeit, sprache)].append(d)
     return gruppen
 
 
@@ -336,9 +371,10 @@ def liste(saetze):
     return ", ".join(sorted(str(d["Kennung"]) for d in saetze))
 
 
-def fuer_excel(text):
+def fuer_excel(text, sprache="de"):
     if isinstance(text, str) and len(text) > EXCEL_ZELLE_MAX:
-        return text[:EXCEL_ZELLE_MAX].rsplit(", ", 1)[0] + " ... (vollständige Liste im Blatt Elemente)"
+        rest = " ... (full list on sheet Elements)" if sprache == "en" else " ... (vollständige Liste im Blatt Elemente)"
+        return text[:EXCEL_ZELLE_MAX].rsplit(", ", 1)[0] + rest
     return text
 
 
@@ -350,55 +386,89 @@ def expandiere(felder):
     return aus
 
 
-def hinweise_fuer(daten, name, klassen, felder):
-    """Datenqualität: Was ist beim Lesen eines Modells aufgefallen?"""
+HINWEIS_TEXTE = {
+    "de": {
+        "leer": "%s: Es wurden keine Elemente der gewählten Klassen gefunden.",
+        "geschoss": "%s: Bei %d von %d Elementen ist kein Geschoss zugeordnet.",
+        "geometrie": "%s: Die Geometrie ließ sich bei %d von %d Elementen nicht lesen. "
+                     "Maße und Lage werden dort nicht verglichen.",
+        "flaeche": "%s: Bei %d Platten, Stäben, Fenstern oder Türen fehlt die Fläche.",
+        "laenge": "%s: Bei %d Stäben (IfcMember) fehlt die Länge.",
+        "abgeleitet": "%s: Das IFC enthält keine Mengenangaben. Fläche (bei %d Platten) und Länge "
+                      "(bei %d Stäben) wurden aus dem Hüllquader abgeleitet. Das ist bei einfachen "
+                      "Formen genau, sonst eine Näherung.",
+        "typ_name": "%s: Bei %d Elementen ohne Typobjekt ist der Name fast immer verschieden "
+                    "(vermutlich mit Nummer oder ID). Der Vergleich nach „Typ“ ist dann "
+                    "unzuverlässig. „Typ“ abwählen oder ObjectType bzw. PredefinedType verwenden.",
+        "ohne_typ": "%s: %d Elemente haben kein Typobjekt, als Typ dient ihr Name.",
+        "vorhang": "%s: IfcCurtainWall ist zusammen mit ihren Teilen (%d Elemente) gewählt. "
+                   "Flächen und Längen werden dadurch doppelt gezählt. Entweder die Teile "
+                   "vergleichen und IfcCurtainWall abwählen, oder umgekehrt.",
+    },
+    "en": {
+        "leer": "%s: No elements of the selected classes were found.",
+        "geschoss": "%s: %d of %d elements have no storey assigned.",
+        "geometrie": "%s: The geometry of %d of %d elements could not be read. "
+                     "Dimensions and position are not compared for them.",
+        "flaeche": "%s: The area is missing for %d plates, members, windows or doors.",
+        "laenge": "%s: The length is missing for %d members (IfcMember).",
+        "abgeleitet": "%s: The IFC contains no quantities. Area (for %d plates) and length "
+                      "(for %d members) were derived from the bounding box. This is exact for simple "
+                      "shapes, otherwise an approximation.",
+        "typ_name": "%s: For %d elements without a type object the name is almost always different "
+                    "(probably containing a number or ID). Comparing by “Type” is then unreliable. "
+                    "Deselect “Type” or use ObjectType or PredefinedType instead.",
+        "ohne_typ": "%s: %d elements have no type object, their name is used as type.",
+        "vorhang": "%s: IfcCurtainWall is selected together with its parts (%d elements). "
+                   "Areas and lengths are therefore counted twice. Either compare the parts and "
+                   "deselect IfcCurtainWall, or the other way round.",
+    },
+}
+
+
+def hinweise_fuer(daten, name, klassen, felder, sprache="de"):
+    """Datenqualität: Was ist beim Lesen eines Modells aufgefallen? Gibt (Stufe, Text) zurück,
+    Stufe ist immer "Warnung" oder "Hinweis" (Übersetzung erst bei der Ausgabe)."""
+    t = HINWEIS_TEXTE[sprache_von(sprache)]
     h, n = [], len(daten)
     if n == 0:
-        return [("Warnung", "%s: Es wurden keine Elemente der gewählten Klassen gefunden." % name)]
+        return [("Warnung", t["leer"] % name)]
     elemente = list(daten.values())
     if "Geschoss" in felder:
         k = sum(1 for d in elemente if d["Geschoss"] is None)
         if k:
-            h.append(("Hinweis", "%s: Bei %d von %d Elementen ist kein Geschoss zugeordnet." % (name, k, n)))
+            h.append(("Hinweis", t["geschoss"] % (name, k, n)))
     if GEOMETRIEFELDER & set(felder):
         k = sum(1 for d in elemente if None in (d["dx"], d["dy"], d["dz"]))
         if k:
-            h.append(("Warnung", "%s: Die Geometrie ließ sich bei %d von %d Elementen nicht lesen. "
-                                 "Maße und Lage werden dort nicht verglichen." % (name, k, n)))
+            h.append(("Warnung", t["geometrie"] % (name, k, n)))
     k = sum(1 for d in elemente if d["Klasse"] in ("IfcPlate", "IfcWindow", "IfcDoor", "IfcMember") and d["Flaeche_m2"] is None)
     if k:
-        h.append(("Hinweis", "%s: Bei %d Platten, Stäben, Fenstern oder Türen fehlt die Fläche." % (name, k)))
+        h.append(("Hinweis", t["flaeche"] % (name, k)))
     k = sum(1 for d in elemente if d["Klasse"] == "IfcMember" and d["Laenge_m"] is None)
     if k:
-        h.append(("Hinweis", "%s: Bei %d Stäben (IfcMember) fehlt die Länge." % (name, k)))
+        h.append(("Hinweis", t["laenge"] % (name, k)))
     fa = sum(1 for d in elemente if d.get("_Flaeche_abgeleitet") and d["Klasse"] != "IfcMember")
     la = sum(1 for d in elemente if d.get("_Laenge_abgeleitet"))
     if fa or la:
-        h.append(("Hinweis", "%s: Das IFC enthält keine Mengenangaben. Fläche (bei %d Platten) und Länge "
-                             "(bei %d Stäben) wurden aus dem Hüllquader abgeleitet. Das ist bei einfachen "
-                             "Formen genau, sonst eine Näherung." % (name, fa, la)))
+        h.append(("Hinweis", t["abgeleitet"] % (name, fa, la)))
     ohne_typ = [d for d in elemente if d.get("_Typ_aus_Name")]
     if ohne_typ:
         verschieden = len({(d["Klasse"], d["Typ"]) for d in ohne_typ})
         if len(ohne_typ) >= 10 and verschieden > 0.8 * len(ohne_typ):
-            h.append(("Warnung", "%s: Bei %d Elementen ohne Typobjekt ist der Name fast immer verschieden "
-                                 "(vermutlich mit Nummer oder ID). Der Vergleich nach „Typ“ ist dann "
-                                 "unzuverlässig. „Typ“ abwählen oder ObjectType bzw. PredefinedType "
-                                 "verwenden." % (name, len(ohne_typ))))
+            h.append(("Warnung", t["typ_name"] % (name, len(ohne_typ))))
         else:
-            h.append(("Hinweis", "%s: %d Elemente haben kein Typobjekt, als Typ dient ihr Name." % (name, len(ohne_typ))))
+            h.append(("Hinweis", t["ohne_typ"] % (name, len(ohne_typ))))
     if "IfcCurtainWall" in klassen:
         teile = sum(1 for d in elemente if d.get("ElternKlasse") == "IfcCurtainWall")
         if teile and any(d["Klasse"] == "IfcCurtainWall" for d in elemente):
-            h.append(("Warnung", "%s: IfcCurtainWall ist zusammen mit ihren Teilen (%d Elemente) gewählt. "
-                                 "Flächen und Längen werden dadurch doppelt gezählt. Entweder die Teile "
-                                 "vergleichen und IfcCurtainWall abwählen, oder umgekehrt." % (name, teile)))
+            h.append(("Warnung", t["vorhang"] % (name, teile)))
     return h
 
 
-def vergleiche(alt, neu, felder=None, genauigkeit=None):
+def vergleiche(alt, neu, felder=None, genauigkeit=None, sprache="de"):
     felder = expandiere(felder or VERGLEICHSFELDER)
-    ga, gn = zaehle(alt, felder, genauigkeit), zaehle(neu, felder, genauigkeit)
+    ga, gn = zaehle(alt, felder, genauigkeit, sprache), zaehle(neu, felder, genauigkeit, sprache)
 
     zeilen, einzeln, unveraendert, gruppen = [], [], 0, {}
     for fp in set(ga) | set(gn):
@@ -457,7 +527,7 @@ def vergleiche(alt, neu, felder=None, genauigkeit=None):
 
 # --- BCF-Export -------------------------------------------------------------
 # Eine .bcfzip (BCF 2.1, buildingSMART) mit einem Thema je Zeile der Änderungen. Jedes Thema hat
-# bis zu zwei Ansichten: zuerst der Stand mit mehr Elementen (B bei zugefügten, A bei weggefallenen),
+# bis zu zwei Ansichten: zuerst der Stand mit mehr Elementen (B bei zugefügten, A bei entfallenen),
 # dann der andere Stand. Die Ansicht markiert die Elemente über ihre GlobalId (Auswahl und Farbe)
 # und richtet die Kamera auf ihren gemeinsamen Hüllquader.
 BCF_FARBE = {"A": "FFC8102E", "B": "FF1A7F37"}   # ARGB: A rot, B grün
@@ -469,10 +539,35 @@ def _xml(text):
             .replace('"', "&quot;"))
 
 
-def _zahl(v):
+def _zahl(v, sprache="de"):
     if isinstance(v, float):
-        return ("%.3f" % v).rstrip("0").rstrip(".").replace(".", ",")
+        t = ("%.3f" % v).rstrip("0").rstrip(".")
+        return t if sprache == "en" else t.replace(".", ",")
     return str(v)
+
+
+BCF_TEXTE = {
+    "de": {
+        "projekt": "IFC-Vergleich %s / %s", "elemente": "Elemente", "titel": "Nr %d: %s %s %s%s",
+        "ansicht": "Ansicht %d: Modell %s (%s), %d Elemente %s markiert.", "rot": "rot", "gruen": "grün",
+        "zugefuegt": "%d zugefügt", "entfallen": "%d entfallen",
+        "label_zugefuegt": "zugefügt", "label_entfallen": "entfallen",
+        "beschreibung": "%s in Stand B gegenüber Stand A (Stand A: %d Stück, Stand B: %d Stück). "
+                        "Fingerabdruck: %s. %s Die Ansichten öffnen, während das genannte Modell geladen ist. "
+                        "Die Elemente werden nicht einzeln zugeordnet: markiert sind alle Elemente mit diesem "
+                        "Fingerabdruck im jeweiligen Stand.",
+    },
+    "en": {
+        "projekt": "IFC comparison %s / %s", "elemente": "elements", "titel": "No %d: %s %s %s%s",
+        "ansicht": "View %d: model %s (%s), %d elements marked %s.", "rot": "red", "gruen": "green",
+        "zugefuegt": "%d added", "entfallen": "%d removed",
+        "label_zugefuegt": "added", "label_entfallen": "removed",
+        "beschreibung": "%s in model B compared with model A (model A: %d pcs, model B: %d pcs). "
+                        "Fingerprint: %s. %s Open the views while the named model is loaded. "
+                        "Elements are not matched one by one: all elements with this fingerprint "
+                        "in the respective model are marked.",
+    },
+}
 
 
 def _kamera(saetze):
@@ -524,10 +619,12 @@ def _ansicht(guid, stand, saetze):
     return "\n".join(teile)
 
 
-def schreibe_bcf(erg, felder, namen, ausgabe):
+def schreibe_bcf(erg, felder, namen, ausgabe, sprache="de"):
     """Schreibt die .bcfzip zu einem Ergebnis von vergleiche(). Gibt die Zahl der Themen zurück."""
+    sprache = sprache_von(sprache)
+    t = BCF_TEXTE[sprache]
     felder = expandiere(felder)
-    beschriftung = dict(BASISFELDER, x="x", y="y", z="z")
+    beschriftung = dict(basisfelder(sprache), x="x", y="y", z="z")
     jetzt = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
     with zipfile.ZipFile(ausgabe, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("bcf.version", '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -535,7 +632,7 @@ def schreibe_bcf(erg, felder, namen, ausgabe):
         z.writestr("project.bcfp", '<?xml version="1.0" encoding="UTF-8"?>\n'
                    '<ProjectExtension><Project ProjectId="%s"><Name>%s</Name></Project>'
                    '<ExtensionSchema></ExtensionSchema></ProjectExtension>'
-                   % (uuid.uuid4(), _xml("IFC-Vergleich %s / %s" % tuple(namen))))
+                   % (uuid.uuid4(), _xml(t["projekt"] % tuple(namen))))
         anzahl = 0
         for _, zeile in erg["Aenderungen"].iterrows():
             nr = int(zeile["Nr"])
@@ -546,24 +643,20 @@ def schreibe_bcf(erg, felder, namen, ausgabe):
             zweit = "A" if zuerst == "B" else "B"
             if (a if zweit == "A" else b):
                 staende.append((zweit, a if zweit == "A" else b))
-            merkmale = "; ".join("%s: %s" % (beschriftung.get(f, f), "–" if pd.isna(zeile[f]) else _zahl(zeile[f]))
+            merkmale = "; ".join("%s: %s" % (beschriftung.get(f, f),
+                                             "–" if pd.isna(zeile[f]) else _zahl(zeile[f], sprache))
                                  for f in felder)
-            titel = "Nr %d: %s %s %s%s" % (
+            titel = t["titel"] % (
                 nr, "+%d" % diff if diff > 0 else "−%d" % -diff,
-                zeile["Klasse"] if "Klasse" in felder else "Elemente",
+                zeile["Klasse"] if "Klasse" in felder else t["elemente"],
                 zeile["Typ"] if "Typ" in felder and not pd.isna(zeile["Typ"]) else "",
                 " (%s)" % zeile["Geschoss"] if "Geschoss" in felder and not pd.isna(zeile["Geschoss"]) else "")
             ansichten_text = " ".join(
-                "Ansicht %d: Modell %s (%s), %d Elemente %s markiert." % (
-                    k + 1, s, namen[0 if s == "A" else 1], len(ss), "rot" if s == "A" else "grün")
+                t["ansicht"] % (k + 1, s, namen[0 if s == "A" else 1], len(ss), t["rot"] if s == "A" else t["gruen"])
                 for k, (s, ss) in enumerate(staende))
-            beschreibung = (
-                "%s in Stand B gegenüber Stand A (Stand A: %d Stück, Stand B: %d Stück). "
-                "Fingerabdruck: %s. %s Die Ansichten öffnen, während das genannte Modell geladen ist. "
-                "Die Elemente werden nicht einzeln zugeordnet: markiert sind alle Elemente mit diesem "
-                "Fingerabdruck im jeweiligen Stand."
-                % ("%d zugefügt" % diff if diff > 0 else "%d weggefallen" % -diff, len(a), len(b),
-                   merkmale, ansichten_text))
+            beschreibung = t["beschreibung"] % (
+                t["zugefuegt"] % diff if diff > 0 else t["entfallen"] % -diff, len(a), len(b),
+                merkmale, ansichten_text)
             thema = str(uuid.uuid4())
             ansichten = []
             for k, (stand, saetze) in enumerate(staende):
@@ -582,7 +675,7 @@ def schreibe_bcf(erg, felder, namen, ausgabe):
                 "<Title>%s</Title>" % _xml(titel),
                 "<Index>%d</Index>" % nr,
                 "<Labels>IFC-Vergleich</Labels>",
-                "<Labels>%s</Labels>" % ("zugefügt" if diff > 0 else "weggefallen"),
+                "<Labels>%s</Labels>" % (t["label_zugefuegt"] if diff > 0 else t["label_entfallen"]),
                 "<CreationDate>%s</CreationDate>" % jetzt,
                 "<CreationAuthor>%s</CreationAuthor>" % BCF_AUTOR,
                 "<Description>%s</Description>" % _xml(beschreibung),
@@ -657,64 +750,115 @@ def gesamtflaeche(daten):
                if d["Flaeche_m2"] is not None and d["Klasse"] != "IfcCurtainWall")
 
 
-def status(a, b):
-    return "Neu" if a == 0 else "Entfallen" if b == 0 else "Anzahl geändert"
+STATUS = {"de": ("Neu", "Entfallen", "Anzahl geändert"), "en": ("New", "Removed", "Quantity changed")}
 
 
-def vergleiche_dateien(pfad_a, pfad_b, klassen=None, felder=None, ausgabe="staendevergleich.xlsx",
-                       namen=None, genauigkeit=None, bcf=None):
-    """Liest beide Dateien, vergleicht, schreibt die Excel- und die BCF-Datei und gibt das Ergebnis zurück.
-    bcf: Pfad der .bcfzip, Voreinstellung wie die Excel-Datei mit Endung .bcfzip."""
+def status(a, b, sprache="de"):
+    neu, entfallen, geaendert = STATUS[sprache_von(sprache)]
+    return neu if a == 0 else entfallen if b == 0 else geaendert
+
+
+EXCEL_TEXTE = {
+    "de": {"blaetter": ("Zusammenfassung", "Änderungen", "Elemente", "Hinweise", "Einstellungen"),
+           "stand": ("Stand A", "Stand B"), "klassen": "Komponenten (IFC-Klassen)",
+           "felder": "Vergleichsfelder", "genauigkeit": "Genauigkeit", "genauigkeit_wert": "%s mm bzw. %s m²",
+           "version": "Version ", "hinweis": "Hinweis", "einstellung": "Einstellung", "wert": "Wert",
+           "stufe": "Stufe", "stufen": {"Warnung": "Warnung", "Hinweis": "Hinweis"}, "status": "Status"},
+    "en": {"blaetter": ("Summary", "Changes", "Elements", "Notes", "Settings"),
+           "stand": ("Model A", "Model B"), "klassen": "Components (IFC classes)",
+           "felder": "Compared properties", "genauigkeit": "Precision", "genauigkeit_wert": "%s mm / %s m²",
+           "version": "Version ", "hinweis": "Note", "einstellung": "Setting", "wert": "Value",
+           "stufe": "Level", "stufen": {"Warnung": "Warning", "Hinweis": "Note"}, "status": "Status"},
+}
+
+
+def lese_staende(pfad_a, pfad_b, klassen=None, felder=None):
+    """Liest beide Dateien für einen Vergleich mit diesen Klassen und Feldern. Gibt (alt, neu) zurück."""
     klassen = list(klassen or STANDARD_KLASSEN)
     felder = expandiere(felder or STANDARD_FELDER)
     optionale = [f for f in felder if f in OPTIONALE_FELDER]
     extra = [f for f in felder if f not in BASIS_SCHLUESSEL]
-    geo = any(f in GEOMETRIEFELDER for f in felder) or "IfcMember" in (klassen or STANDARD_KLASSEN)
-    alt = lese_modell(pfad_a, klassen, extra, geo, optionale)
-    neu = lese_modell(pfad_b, klassen, extra, geo, optionale)
+    geo = any(f in GEOMETRIEFELDER for f in felder) or "IfcMember" in klassen
+    return (lese_modell(pfad_a, klassen, extra, geo, optionale),
+            lese_modell(pfad_b, klassen, extra, geo, optionale))
+
+
+def werte_aus(alt, neu, klassen=None, felder=None, ausgabe="staendevergleich.xlsx", namen=("A.ifc", "B.ifc"),
+              genauigkeit=None, bcf=None, sprache="de"):
+    """Vergleicht zwei eingelesene Stände, schreibt die Excel- und die BCF-Datei in der gewählten
+    Sprache ("de" oder "en") und gibt das Ergebnis zurück. Ohne erneutes Einlesen der IFC-Dateien,
+    daher auch zum Wechsel der Sprache nach einem Vergleich."""
+    sprache = sprache_von(sprache)
+    t = EXCEL_TEXTE[sprache]
+    k = kopf(sprache)
+    klassen = list(klassen or STANDARD_KLASSEN)
+    felder = expandiere(felder or STANDARD_FELDER)
     genauigkeit = dict(STANDARD_GENAUIGKEIT, **(genauigkeit or {}))
-    erg = vergleiche(alt, neu, felder, genauigkeit)
-    hinweise = hinweise_fuer(alt, "Stand A", klassen, felder) + hinweise_fuer(neu, "Stand B", klassen, felder)
-    namen = namen or (pfad_a, pfad_b)
+    erg = vergleiche(alt, neu, felder, genauigkeit, sprache)
+    hinweise = (hinweise_fuer(alt, t["stand"][0], klassen, felder, sprache)
+                + hinweise_fuer(neu, t["stand"][1], klassen, felder, sprache))
+    zahl = (lambda v: "%g" % v) if sprache == "en" else (lambda v: ("%g" % v).replace(".", ","))
     einstellungen = pd.DataFrame(
-        [("Stand A", namen[0]), ("Stand B", namen[1]),
-         ("Komponenten (IFC-Klassen)", ", ".join(klassen)),
-         ("Vergleichsfelder", ", ".join(KOPF.get(f, f) for f in felder)),
-         ("Genauigkeit", "%s mm bzw. %s m²" % (("%g" % genauigkeit["mm"]).replace(".", ","),
-                                                ("%g" % genauigkeit["m2"]).replace(".", ",")))]
-        + [("Version " + k, v) for k, v in versionen().items()]
-        + [("Hinweis", HAFTUNGSHINWEIS)],
-        columns=["Einstellung", "Wert"])
+        [(t["stand"][0], namen[0]), (t["stand"][1], namen[1]),
+         (t["klassen"], ", ".join(klassen)),
+         (t["felder"], ", ".join(k.get(f, f) for f in felder)),
+         (t["genauigkeit"], t["genauigkeit_wert"] % (zahl(genauigkeit["mm"]), zahl(genauigkeit["m2"])))]
+        + [(t["version"] + n, v) for n, v in versionen().items()]
+        + [(t["hinweis"], HAFTUNGSHINWEISE[sprache])],
+        columns=[t["einstellung"], t["wert"]])
+    blatt = t["blaetter"]
     with pd.ExcelWriter(ausgabe) as writer:
-        anzeige(erg["Zusammenfassung"]).to_excel(writer, sheet_name="Zusammenfassung", index=False)
-        aend = erg["Aenderungen"].assign(Elemente=erg["Aenderungen"]["Elemente"].map(fuer_excel))
-        aend.insert(1, "Status", [status(a, b) for a, b in zip(aend["Stueck A"], aend["Stueck B"])])
-        anzeige(aend) \
-            .to_excel(writer, sheet_name="Änderungen", index=False)
-        anzeige(erg["Elemente"]).to_excel(writer, sheet_name="Elemente", index=False)
-        pd.DataFrame(hinweise, columns=["Stufe", "Hinweis"]).to_excel(writer, sheet_name="Hinweise", index=False)
-        einstellungen.to_excel(writer, sheet_name="Einstellungen", index=False)
+        anzeige(erg["Zusammenfassung"], sprache).to_excel(writer, sheet_name=blatt[0], index=False)
+        aend = erg["Aenderungen"].assign(Elemente=erg["Aenderungen"]["Elemente"].map(lambda x: fuer_excel(x, sprache)))
+        aend.insert(1, t["status"], [status(a, b, sprache) for a, b in zip(aend["Stueck A"], aend["Stueck B"])])
+        anzeige(aend, sprache).to_excel(writer, sheet_name=blatt[1], index=False)
+        anzeige(erg["Elemente"], sprache).to_excel(writer, sheet_name=blatt[2], index=False)
+        pd.DataFrame([(t["stufen"][s], x) for s, x in hinweise], columns=[t["stufe"], t["hinweis"]]) \
+            .to_excel(writer, sheet_name=blatt[3], index=False)
+        einstellungen.to_excel(writer, sheet_name=blatt[4], index=False)
     bcf = bcf or (ausgabe.rsplit(".", 1)[0] + ".bcfzip")
-    themen = schreibe_bcf(erg, felder, [str(n).replace("\\", "/").rsplit("/", 1)[-1] for n in namen], bcf)
+    themen = schreibe_bcf(erg, felder, [str(n).replace("\\", "/").rsplit("/", 1)[-1] for n in namen], bcf, sprache)
     erg.update(anzahl_a=len(alt), anzahl_b=len(neu), flaeche_a=gesamtflaeche(alt),
                flaeche_b=gesamtflaeche(neu), ausgabe=ausgabe, hinweise=hinweise, bcf=bcf, bcf_themen=themen)
     return erg
 
 
-def main(pfad_a, pfad_b, ausgabe="staendevergleich.xlsx"):
-    erg = vergleiche_dateien(pfad_a, pfad_b, ausgabe=ausgabe)
-    print("Stand A: %d Elemente, Stand B: %d Elemente" % (erg["anzahl_a"], erg["anzahl_b"]))
-    print("Unverändert: %d, zugefügt: %d, weggefallen: %d" % (
-        erg["unveraendert"], erg["zugefuegt"], erg["weggefallen"]))
-    print("Fläche (Paneele und Fenster): A %.2f m², B %.2f m², Differenz %+.2f m²" % (
-        erg["flaeche_a"], erg["flaeche_b"], erg["flaeche_b"] - erg["flaeche_a"]))
+def vergleiche_dateien(pfad_a, pfad_b, klassen=None, felder=None, ausgabe="staendevergleich.xlsx",
+                       namen=None, genauigkeit=None, bcf=None, sprache="de"):
+    """Liest beide Dateien, vergleicht, schreibt die Excel- und die BCF-Datei und gibt das Ergebnis zurück.
+    bcf: Pfad der .bcfzip, Voreinstellung wie die Excel-Datei mit Endung .bcfzip.
+    sprache: "de" oder "en" für Excel, BCF und Hinweise."""
+    alt, neu = lese_staende(pfad_a, pfad_b, klassen, felder)
+    return werte_aus(alt, neu, klassen, felder, ausgabe, namen or (pfad_a, pfad_b), genauigkeit, bcf, sprache)
+
+
+CLI_TEXTE = {
+    "de": ("Stand A: %d Elemente, Stand B: %d Elemente", "Unverändert: %d, zugefügt: %d, entfallen: %d",
+           "Fläche (Paneele und Fenster): A %.2f m², B %.2f m², Differenz %+.2f m²", "Geschrieben:",
+           "Geschrieben: %s (%d Themen, eines je Zeile der Änderungen)"),
+    "en": ("Model A: %d elements, model B: %d elements", "Unchanged: %d, added: %d, removed: %d",
+           "Area (panels and windows): A %.2f m², B %.2f m², difference %+.2f m²", "Written:",
+           "Written: %s (%d topics, one per row of the changes)"),
+}
+
+
+def main(pfad_a, pfad_b, ausgabe=None, sprache="de"):
+    sprache = sprache_von(sprache)
+    ausgabe = ausgabe or ("ifc_comparison.xlsx" if sprache == "en" else "staendevergleich.xlsx")
+    erg = vergleiche_dateien(pfad_a, pfad_b, ausgabe=ausgabe, sprache=sprache)
+    t = CLI_TEXTE[sprache]
+    stufen = EXCEL_TEXTE[sprache]["stufen"]
+    print(t[0] % (erg["anzahl_a"], erg["anzahl_b"]))
+    print(t[1] % (erg["unveraendert"], erg["zugefuegt"], erg["weggefallen"]))
+    print(t[2] % (erg["flaeche_a"], erg["flaeche_b"], erg["flaeche_b"] - erg["flaeche_a"]))
     for stufe, text in erg["hinweise"]:
-        print("%s: %s" % (stufe, text))
-    print("Geschrieben:", ausgabe)
-    print("Geschrieben: %s (%d Themen, eines je Zeile der Änderungen)" % (erg["bcf"], erg["bcf_themen"]))
+        print("%s: %s" % (stufen[stufe], text))
+    print(t[3], ausgabe)
+    print(t[4] % (erg["bcf"], erg["bcf_themen"]))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("Aufruf: python vergleiche_staende.py <Stand_A.ifc> <Stand_B.ifc>")
-    main(sys.argv[1], sys.argv[2])
+    argumente = [a for a in sys.argv[1:] if a not in ("--en", "--de")]
+    if len(argumente) != 2:
+        sys.exit("Aufruf / usage: python vergleiche_staende.py [--en] <Stand_A.ifc> <Stand_B.ifc>")
+    main(argumente[0], argumente[1], sprache="en" if "--en" in sys.argv[1:] else "de")
